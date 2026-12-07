@@ -3,6 +3,7 @@
 케이스는 tests/cases/<이름>/ 폴더 하나에 하나씩 있다.
   case.py    build(path): 합성 pcap을 만든다. EXPECTED: 기대값
   README.md  이 케이스가 재현하는 실측 상황과 기대값의 근거
+EXPECTED에 'port'가 있으면 analyze.py에 --port로 넘긴다(없으면 analyze.py 기본값 443).
 
 사용:
   python tests/run_cases.py                      # 저장소의 analyze.py로 전체 케이스
@@ -40,8 +41,9 @@ def load_cases():
     return cases
 
 
-def analyze(script, pcap):
-    out = subprocess.run([sys.executable, '-I', script, pcap, '--host', HOST], capture_output=True, text=True)
+def analyze(script, pcap, port=None):
+    cmd = [sys.executable, '-I', script, pcap, '--host', HOST] + (['--port', str(port)] if port else [])
+    out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip())
     return json.loads(out.stdout)
@@ -106,7 +108,7 @@ def main():
             continue
         pcap = os.path.join(out_dir, name + '.pcap')
         mod.build(pcap)
-        result = analyze(a.analyze, pcap)
+        result = analyze(a.analyze, pcap, mod.EXPECTED.get('port'))
         errors = compare(result, mod.EXPECTED)
         summary = [(s['index'], s['round_segments'], '대역폭 제한' if s['bandwidth_limited'] else '')
                    for s in result.get('stages', [])]

@@ -14,7 +14,7 @@ python tests/run_cases.py                     # 전체
 python tests/run_cases.py --only early-flush  # 하나만
 python tests/run_cases.py --keep /tmp/cases   # 만든 pcap을 남겨 Wireshark로 보기
 ```
-`EXPECTED`에 `loss`가 없으면 손실 흔적이 하나도 없어야 통과합니다. 손실 없는 케이스에서 손실을 잘못 잡지 않는지도 함께 확인하는 셈입니다. 단계별 `rounds`를 빼면 그 단계의 라운드는 검사하지 않습니다.
+`EXPECTED`에 `loss`가 없으면 손실 흔적이 하나도 없어야 통과합니다. 손실 없는 케이스에서 손실을 잘못 잡지 않는지도 함께 확인하는 셈입니다. 단계별 `rounds`를 빼면 그 단계의 라운드는 검사하지 않습니다. `EXPECTED`에 `port`가 있으면 analyze.py에 `--port`로 넘깁니다.
 
 기대값과 다르면 `FAIL`과 다른 항목을 출력하고 종료 코드 1로 끝납니다. 라운드 수는 정확히 맞아야 하고, 라운드 크기는 ±3세그먼트, 대기 시간은 ±5ms, RTT는 ±0.5ms까지 허용합니다(라운드 경계 세그먼트가 TCP timestamp 해상도 1ms 때문에 이웃 라운드로 넘어갈 수 있어서).
 
@@ -30,6 +30,7 @@ python tests/run_cases.py --keep /tmp/cases   # 만든 pcap을 남겨 Wireshark�
 | [network-loss](network-loss/README.md) | 세그먼트가 네트워크에서 사라져 재전송본만 보임 | 늦게 채워진 구간 1 (2단계) |
 | [spurious-retransmission](spurious-retransmission/README.md) | 원본이 도착했는데 서버가 또 보냄 | 같은 구간 재수신 1 (2단계) |
 | [capture-miss](capture-miss/README.md) | 클라이언트는 받았는데 tcpdump가 놓침 | 캡처 누락 1 (2단계) |
+| [non-default-port](non-default-port/README.md) | 443이 아닌 포트(`:8443`)로 서비스 | `--port 8443`으로 연결을 찾고 정상 판정 |
 
 ## 케이스 추가하기
 1. `cases/<새-케이스>/case.py`에 `build(path)`와 `EXPECTED`를 만든다. 합성 패킷은 `tests/gen.py`의 `Flow`로 만든다.

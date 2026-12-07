@@ -7,6 +7,7 @@
 
 사용: analyze.py run-1.pcap --host example.com
       analyze.py capture.pcap --host example.com --window rtt-runs/run-1.json   # 수동 캡처 파일에서 그 회차 구간만
+      analyze.py run-1.pcap --host example.com --port 8443                      # 443이 아닌 포트(https://example.com:8443/)
 """
 import argparse, collections, json, socket, struct, sys
 import dpkt
@@ -15,6 +16,7 @@ REQUEST_MIN_PAYLOAD = 60      # 이보다 작은 클라이언트 데이터는 HT
 ROUND_GAP_RATIO = 0.5         # 요청 묶음 구분, timestamp 없는 연결의 라운드 구분에 쓰는 공백 기준
 STALL_GAP_RATIO = 3.0         # 보고용 이름 붙이기만: 서버 유휴가 이보다 길면 'CDN MISS 등 긴 대기', 짧으면 '서버 대기'
 STALL_GAP_MIN_MS = 20.0
+DEFAULT_PORT = 443            # 서버 포트 기본값(https). --port 또는 run-N.json의 port로 바꾼다
 MIN_INIT_CWND = 10            # 초기 cwnd(RFC 6928). cwnd 하한 = 이 값 + 지금까지 ACK된 세그먼트
 
 
@@ -354,16 +356,16 @@ def data_option_bytes(pkts):
     return lens.most_common(1)[0][0] if lens else None
 
 
-def collect_flows(path, window=None):
+def collect_flows(path, window=None, port=DEFAULT_PORT):
     flows = {}
     for ts, ip in ip_packets(path):
         if window and not (window[0] <= ts <= window[1]):
             continue
         tcp = ip.data
         src, dst = addr(ip, 'src'), addr(ip, 'dst')
-        if tcp.dport == 443:
+        if tcp.dport == port:
             key, direction = (src, tcp.sport, dst), 'c2s'
-        elif tcp.sport == 443:
+        elif tcp.sport == port:
             key, direction = (dst, tcp.dport, src), 's2c'
         else:
             continue
@@ -408,11 +410,13 @@ def pick_flow(flows, host, server_ip, client_port=None):
     return cands[0][2], [{'client_port': c[2]['cport'], 'server_bytes': -c[1]} for c in cands]
 
 
-def analyze(path, host=None, server_ip=None, client_port=None, window=None):
-    flows = collect_flows(path, window)
+def analyze(path, host=None, server_ip=None, client_port=None, window=None, port=None):
+    port = port or DEFAULT_PORT
+    flows = collect_flows(path, window, port)
     flow, n_candidates = pick_flow(flows, host, server_ip, client_port)
     if not flow:
-        return {'error': f'대상 연결을 찾지 못했습니다 (host={host}, server_ip={server_ip}). 새 연결(SYN)부터 캡처됐는지 확인하세요.'}
+        return {'error': f'대상 연결을 찾지 못했습니다 (host={host}, server_ip={server_ip}, port={port}). '
+                         '새 연결(SYN)부터 캡처됐는지, 서버 포트가 맞는지(--port) 확인하세요.'}
     pkts = flow['pkts']
     t_syn = next(ts for ts, d, t in pkts if d == 'c2s' and t.flags & dpkt.tcp.TH_SYN)
     synack = next(((ts, t) for ts, d, t in pkts if d == 's2c' and t.flags & dpkt.tcp.TH_SYN and t.flags & dpkt.tcp.TH_ACK), None)
@@ -625,13 +629,15 @@ def main():
     ap.add_argument('--host')
     ap.add_argument('--server-ip')
     ap.add_argument('--client-port', type=int)
-    ap.add_argument('--window', help='capture.py가 남긴 run-N.json. 그 회차의 시작~끝 시각 패킷만 분석')
+    ap.add_argument('--window', help='capture.py가 남긴 run-N.json. 그 회차의 시작~끝 시각 패킷만 분석(서버 포트도 여기서 읽음)')
+    ap.add_argument('--port', type=int, help=f'서버 포트 (기본: --window의 run-N.json에 적힌 값, 없으면 {DEFAULT_PORT})')
     a = ap.parse_args()
-    window = None
+    window, port = None, a.port
     if a.window:
-        w = json.load(open(a.window))['window']
-        window = (w['start'], w['end'])
-    out = [analyze(p, a.host, a.server_ip, a.client_port, window) for p in a.pcap]
+        meta = json.load(open(a.window))
+        window = (meta['window']['start'], meta['window']['end'])
+        port = port or meta.get('port')
+    out = [analyze(p, a.host, a.server_ip, a.client_port, window, port) for p in a.pcap]
     json.dump(out if len(out) > 1 else out[0], sys.stdout, ensure_ascii=False, indent=2)
     print()
 

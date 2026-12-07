@@ -172,6 +172,7 @@ cd skills/rtt-measure
 for f in rtt-runs/run-*.pcap; do
   ../../.venv/bin/python scripts/analyze.py "$f" --host example.com > "${f%.pcap}.analysis.json"
 done
+# https://example.com:8443/ 처럼 443이 아닌 포트면 analyze.py에 --port 8443을 붙입니다(capture.py는 URL의 포트로 캡처).
 ../../.venv/bin/python scripts/budget.py rtt-runs/run-*.analysis.json --target-stage 2
 ```
 
@@ -201,6 +202,7 @@ python tests/test_budget.py                                        # 합성 회�
 python tests/test_payload.py                                       # 헤더에서 읽은 옵션 길이로 세그먼트당 데이터 확인
 python tests/run_cases.py                                          # 합성 캡처 케이스를 기대값과 비교 (tests/cases/)
 python tests/test_capture.py                                       # 가짜 tcpdump로 캡처 시작 대기·종료 통계 확인
+python tests/test_port.py                                          # 서버 포트를 URL에서 읽는지(443 고정 아님) 확인
 ```
 
 모든 테스트는 실패하면 종료 코드 1로 끝납니다. 테스트 목록과 케이스 설명은 [tests/README.md](tests/README.md)에 있습니다.

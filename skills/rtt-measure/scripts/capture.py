@@ -13,7 +13,7 @@
   capture.py https://example.com/ --runs 5 --warmup --out rtt-runs
   capture.py https://example.com/ --runs 5 --warmup --out rtt-runs --no-capture
 """
-import argparse, json, os, platform, re, shutil, signal, subprocess, sys, threading, time
+import argparse, json, os, platform, re, shlex, shutil, signal, subprocess, sys, threading, time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
@@ -76,20 +76,38 @@ def default_iface():
     return 'en0'
 
 
-def tcpdump_cmd(iface, path):
+DEFAULT_PORT = 443
+
+
+def url_port(url):
+    """측정할 서버 포트. URL에 적힌 포트(https://host:8443/), 없으면 https 기본 443.
+    http://는 받지 않는다: 브라우저는 HTTP/2를 TLS 위에서만 쓰고(h2c 미지원), 대상 연결은 TLS ClientHello의 SNI로 찾는다."""
+    u = urlparse(url)
+    if u.scheme != 'https':
+        raise ValueError(f'https:// URL만 측정할 수 있습니다 ({url}). 브라우저는 HTTP/2를 TLS 위에서만 쓰고, '
+                         '대상 연결을 TLS의 SNI로 찾기 때문입니다.')
+    return u.port or DEFAULT_PORT
+
+
+def capture_filter(port):
+    # 'tcp port N': TCP만. 같은 번호의 UDP(QUIC, HTTP/3)는 브라우저에서 --disable-quic으로 끈다.
+    return f'tcp port {port}'
+
+
+def tcpdump_cmd(iface, path, port=DEFAULT_PORT):
     # 패킷 전체를 저장한다: SNI(ClientHello)를 읽어야 대상 연결을 찾을 수 있다.
     # --immediate-mode: 커널이 패킷을 버퍼에 모아 두지 않고 바로 넘긴다. 이게 없으면 macOS에서 패킷이 약 1초 버퍼에 머물다
     # 써지는데, 그 사이 tcpdump를 끝내면 버퍼에 남은 패킷이 파일에 안 남고 'dropped by kernel'에도 잡히지 않는다
     # (실측: 끝나고 0.5초 뒤 종료한 curl 연결 4회 중 3회가 파일에 통째로 없음. --immediate-mode로는 4회 모두 완전).
-    return ['tcpdump', '--immediate-mode', '-i', iface, '-U', '-w', path, 'tcp port 443']
+    return ['tcpdump', '--immediate-mode', '-i', iface, '-U', '-w', path, capture_filter(port)]
 
 
-def can_capture(iface):
+def can_capture(iface, port=DEFAULT_PORT):
     """sudo 없이 tcpdump를 열 수 있는지 1초 안에 확인"""
     if not shutil.which('tcpdump'):
         return False, 'tcpdump가 설치되어 있지 않습니다.'
     try:
-        p = subprocess.run(['tcpdump', '-i', iface, '-c', '1', '-w', os.devnull, 'tcp port 443'],
+        p = subprocess.run(['tcpdump', '-i', iface, '-c', '1', '-w', os.devnull, capture_filter(port)],
                            capture_output=True, timeout=1.5)
         if p.returncode == 0:
             return True, 'ok'
@@ -123,10 +141,10 @@ class Capture:
         return '\n'.join(self.lines)
 
 
-def start_capture(iface, path, timeout=READY_TIMEOUT_S):
+def start_capture(iface, path, port=DEFAULT_PORT, timeout=READY_TIMEOUT_S):
     """tcpdump를 켜고, 캡처 준비가 끝났다는 줄('listening on ...')이 나올 때까지 기다린다.
     준비 전에 브라우저를 열면 연결의 맨 앞(SYN, ClientHello)이 파일에 남지 않아 analyze.py가 연결을 찾지 못한다."""
-    proc = subprocess.Popen(tcpdump_cmd(iface, path), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(tcpdump_cmd(iface, path, port), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     cap = Capture(proc)
     deadline = time.time() + timeout
     while not cap.ready.wait(0.05):
@@ -191,7 +209,7 @@ def visit(url, settle_ms):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('url', nargs='?')
+    ap.add_argument('url', nargs='?', help='https:// URL. --check와 함께 주면 그 URL의 포트로 확인')
     ap.add_argument('--check', action='store_true', help='sudo 없이 캡처 가능한지만 확인')
     ap.add_argument('--runs', type=int, default=5)
     ap.add_argument('--out', default='rtt-runs')
@@ -202,12 +220,16 @@ def main():
     ap.add_argument('--group-gap-ms', type=float, default=10, help='requestStart가 이만큼 벌어지면 다른 요청 묶음')
     a = ap.parse_args()
 
+    try:
+        port = url_port(a.url) if a.url else DEFAULT_PORT
+    except ValueError as e:
+        ap.error(str(e))
     if a.check:
         # 수동 캡처 명령의 -w 경로가 이 폴더 안이다. 폴더가 없으면 tcpdump가 파일을 열지 못하고 바로 끝난다.
         os.makedirs(a.out, exist_ok=True)
-        ok, why = can_capture(a.iface)
+        ok, why = can_capture(a.iface, port)
         print('자동 캡처 가능' if ok else f'자동 캡처 불가: {why}')
-        print('수동 캡처 명령어(본인 터미널에서 실행): sudo ' + ' '.join(tcpdump_cmd(a.iface, os.path.abspath(os.path.join(a.out, 'capture.pcap')))))
+        print('수동 캡처 명령어(본인 터미널에서 실행): sudo ' + shlex.join(tcpdump_cmd(a.iface, os.path.abspath(os.path.join(a.out, 'capture.pcap')), port)))
         sys.exit(0 if ok else 1)
     if not a.url:
         ap.error('URL이 필요합니다')
@@ -218,7 +240,7 @@ def main():
         visit(a.url, 300)
     for n in range(1, a.runs + 1):
         pcap = os.path.join(a.out, f'run-{n}.pcap')
-        cap = None if a.no_capture else start_capture(a.iface, pcap)
+        cap = None if a.no_capture else start_capture(a.iface, pcap, port)
         started = time.time()
         stats = None
         try:
@@ -235,7 +257,7 @@ def main():
         seen = {r['name'] for r in same_host}
         protocols = sorted({r['protocol'] for r in same_host if r['protocol']} | ({data['nav']['protocol']} if data['nav'] else set()))
         meta = {
-            'url': a.url, 'host': host, 'protocols': protocols,
+            'url': a.url, 'host': host, 'port': port, 'protocols': protocols,   # port: analyze.py --window가 읽는다
             'window': {'start': started, 'end': ended},          # 수동 캡처 파일을 회차별로 나누는 기준
             'pcap': None if a.no_capture else pcap,
             'capture_stats': stats,                               # 자동 캡처일 때 tcpdump 종료 통계(커널 드롭 수 등)
@@ -252,7 +274,7 @@ def main():
         if any(p != 'h2' for p in protocols):
             print('  ! HTTP/2가 아닌 프로토콜이 섞였습니다. 이 회차는 분석에서 빼세요.')
         if stats and stats['dropped_by_kernel']:
-            # 드롭 수는 필터(tcp port 443)를 통과한 모든 연결 기준이라 대상 연결에서 빠졌는지는 알 수 없다.
+            # 드롭 수는 필터(tcp port N)를 통과한 모든 연결 기준이라 대상 연결에서 빠졌는지는 알 수 없다.
             # 대상 연결에서 빠졌으면 analyze.py가 캡처에 없는 구간을 ACK한 것으로 찾아 '캡처 누락'으로 표시하고 budget.py가 뺀다.
             print(f"  ! tcpdump가 패킷 {stats['dropped_by_kernel']}개를 기록하지 못했습니다(커널 캡처 버퍼 넘침). "
                   "analyze.py 결과의 loss.capture_missed_ranges를 확인하세요.")

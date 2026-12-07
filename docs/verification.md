@@ -149,6 +149,6 @@ poudy.site(HTTP/2, Next.js SSR, HTML 압축 후 46kB) 5회 실측에서, 5회 �
 | --- | --- | --- |
 | curl 연결이 끝나고 0.5초 뒤 tcpdump 종료, 4회 | 1회만 기록, 3회는 연결이 파일에 통째로 없음 | 4회 모두 SYN부터 양쪽 FIN까지 완전 |
 
-종료할 때 `N packets dropped by kernel` 등 통계를 읽어 `run-N.json`의 `capture_stats`에 남기고, 드롭이 있으면 경고합니다. 드롭 수는 443 포트 전체 기준이라, 대상 연결에서 빠졌는지는 analyze.py의 캡처 누락 감지로 판단합니다.
+종료할 때 `N packets dropped by kernel` 등 통계를 읽어 `run-N.json`의 `capture_stats`에 남기고, 드롭이 있으면 경고합니다. 드롭 수는 캡처 포트 전체 기준이라, 대상 연결에서 빠졌는지는 analyze.py의 캡처 누락 감지로 판단합니다.
 
 브라우저까지 띄우는 실제 측정(`capture.py <URL>`)은 이 PR에서 돌려 보지 않았습니다. tcpdump 시작·종료 함수는 실제 tcpdump로, 실패 경우(권한 없음, 준비 줄 없음)는 가짜 tcpdump로(`tests/test_capture.py`) 확인했습니다.
