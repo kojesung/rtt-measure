@@ -15,4 +15,4 @@ jobs:
       - run: python tests/test_real_rounds.py
       - run: python tests/test_budget.py
       - run: python tests/test_payload.py
-      - run: python tests/run_cases.py skills/rtt-measure/scripts/analyze.py
+      - run: python tests/run_cases.py
