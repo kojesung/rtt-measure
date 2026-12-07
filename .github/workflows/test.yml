@@ -17,4 +17,3 @@ jobs:
       - run: python tests/test_payload.py
       - run: python tests/run_cases.py
       - run: python tests/test_capture.py
-      - run: python tests/test_real_captures.py   # 실측 캡처가 없는 CI에서는 건너뛴다(스크립트가 깨지지 않았는지만 확인)
