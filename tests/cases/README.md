@@ -14,6 +14,8 @@ python tests/run_cases.py                     # 전체
 python tests/run_cases.py --only early-flush  # 하나만
 python tests/run_cases.py --keep /tmp/cases   # 만든 pcap을 남겨 Wireshark로 보기
 ```
+`EXPECTED`에 `loss`가 없으면 손실 흔적이 하나도 없어야 통과합니다. 손실 없는 케이스에서 손실을 잘못 잡지 않는지도 함께 확인하는 셈입니다. 단계별 `rounds`를 빼면 그 단계의 라운드는 검사하지 않습니다.
+
 기대값과 다르면 `FAIL`과 다른 항목을 출력하고 종료 코드 1로 끝납니다. 라운드 수는 정확히 맞아야 하고, 라운드 크기는 ±3세그먼트, 대기 시간은 ±5ms, RTT는 ±0.5ms까지 허용합니다(라운드 경계 세그먼트가 TCP timestamp 해상도 1ms 때문에 이웃 라운드로 넘어갈 수 있어서).
 
 ## 케이스 목록
@@ -25,6 +27,9 @@ python tests/run_cases.py --keep /tmp/cases   # 만든 pcap을 남겨 Wireshark�
 | [early-flush](early-flush/README.md) | HTML 앞부분을 받자마자 하위 리소스 요청 | 1단계 / 2단계로 분리 |
 | [inflated-handshake-rtt](inflated-handshake-rtt/README.md) | 와이파이에서 handshake RTT만 부풂 | 전송 중 RTT 20ms, 4라운드 |
 | [round-phase-shift](round-phase-shift/README.md) | 큐로 라운드 간격이 최소 RTT보다 길어짐 | 4라운드 (조각 라운드 없음) |
+| [network-loss](network-loss/README.md) | 세그먼트가 네트워크에서 사라져 재전송본만 보임 | 늦게 채워진 구간 1 (2단계) |
+| [spurious-retransmission](spurious-retransmission/README.md) | 원본이 도착했는데 서버가 또 보냄 | 같은 구간 재수신 1 (2단계) |
+| [capture-miss](capture-miss/README.md) | 클라이언트는 받았는데 tcpdump가 놓침 | 캡처 누락 1 (2단계) |
 
 ## 케이스 추가하기
 1. `cases/<새-케이스>/case.py`에 `build(path)`와 `EXPECTED`를 만든다. 합성 패킷은 `tests/gen.py`의 `Flow`로 만든다.

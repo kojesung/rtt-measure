@@ -2,10 +2,12 @@
   1) 총 RTT는 단계별 최빈값의 합이 아니라 회차별 합의 범위·분포
   2) 회차별 라운드가 N과 N+1로 갈리면 범위로 내고, 모델 여유와 실측 "N으로 고정하려면"을 함께 낸다
   3) 판정 불가일 때 재측정 안내: 9회 미만이면 회차를 늘리고, 이미 9회 이상이면 네트워크를 바꾼다
+  4) 손실 흔적(재전송, 캡처 누락)이 있는 회차는 뺀다. 목표 단계가 있으면 그 단계까지의 손실만 본다
 """
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'skills', 'rtt-measure', 'scripts'))
-from budget import calibrate, report
+import json, tempfile
+from budget import calibrate, report, load
 
 fail = 0
 def check(name, ok, detail):
@@ -115,5 +117,51 @@ line = unstable(9, [20] * 8 + [45])
 check('9회 + RTT 2배 흔들림이면 네트워크 변경', '이미 9회' in line and '2배 이상 흔들렸으므로' in line and '9회로 늘려' not in line, line)
 line = unstable(9, [20] * 9)
 check('9회 + RTT 안정이면 네트워크 변경', '이미 9회' in line and '유선이나 다른 네트워크' in line, line)
+
+
+# 4) 손실 흔적이 있는 회차는 뺀다
+def with_loss(r, **loss):
+    r = dict(r)
+    r['loss'] = {'duplicate_segments': 0, 'late_segments': 0, 'capture_missed_ranges': 0, 'client_sack_packets': 0,
+                 'stages': [], **loss}
+    return r
+
+def loaded(runs, target=None):
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for k, r in enumerate(runs):
+            p = os.path.join(d, f'{k}.json'); json.dump(r, open(p, 'w')); paths.append(p)
+        return load(paths, target)
+
+base = [[5], [60, 120, 200]]
+ok, bad = loaded([with_loss(run(1, base)),
+                  with_loss(run(2, base), late_segments=1, client_sack_packets=20, stages=[2]),
+                  with_loss(run(3, base), duplicate_segments=1, stages=[2]),
+                  with_loss(run(4, base), capture_missed_ranges=1)])
+check('손실 없는 회차만 남음', [r['file'] for r in ok] == ['run-1.pcap'], [r['file'] for r in ok])
+check('늦게 채워진 구간(네트워크 손실)은 제외', any('run-2.pcap: 재전송(늦게 채워진 구간) 1회 (2단계)로 제외' == b for b in bad), bad)
+check('같은 구간 재수신은 제외', any('run-3.pcap: 재전송(같은 구간 재수신) 1회 (2단계)로 제외' == b for b in bad), bad)
+check('캡처 누락은 제외', any('run-4.pcap: 캡처 누락 1회로 제외' == b for b in bad), bad)
+
+# SACK만 있고 손실 흔적이 없으면 빼지 않는다(SACK는 손실의 결과로 붙는 것이라 따로 판정하지 않음)
+ok, bad = loaded([with_loss(run(1, base), client_sack_packets=3)])
+check('SACK만으로는 빼지 않음', len(ok) == 1 and not bad, bad)
+
+# 목표 단계가 있으면 그 단계까지의 손실만 본다. 블로그 개선 전 캡처: 3단계(이미지)에서만 손실, 목표는 2단계
+late3 = with_loss(run(1, base), late_segments=208, stages=[3])
+ok, bad = loaded([late3], target=2)
+check('목표 단계 뒤 손실은 포함', len(ok) == 1 and not bad, bad)
+check('포함했다는 설명을 남김', ok and ok[0].get('loss_after_target') == '재전송(늦게 채워진 구간) 208회 (3단계)', ok and ok[0].get('loss_after_target'))
+ok, bad = loaded([late3])
+check('목표 단계가 없으면 어디서 났든 제외', not ok, bad)
+ok, bad = loaded([with_loss(run(1, base), late_segments=1, stages=[2, 3])], target=2)
+check('목표 단계에도 손실이 있으면 제외', not ok, bad)
+ok, bad = loaded([with_loss(run(1, base), duplicate_segments=1, stages=[0])], target=2)
+check('handshake 중 손실은 제외', not ok and 'handshake' in bad[0], bad)
+
+# loss가 없는 예전 analysis.json은 재전송 집계만 본다
+old = dict(run(1, base)); old['retransmissions'] = 2
+ok, bad = loaded([old, run(2, base)])
+check('예전 형식: 재전송 집계로 제외', [r['file'] for r in ok] == ['run-2.pcap'] and bad == ['run-1.pcap: 재전송 2회로 제외'], bad)
 
 sys.exit(1 if fail else 0)

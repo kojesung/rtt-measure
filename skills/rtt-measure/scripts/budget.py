@@ -13,18 +13,45 @@ OVERHEAD = 1.015     # 압축된 본문 → TLS 레코드·HTTP/2 프레임 포�
 MARGIN_SEGMENTS = 2  # 경계에 딱 맞추지 않도록 권장값에 더하는 여유
 
 
-def load(paths):
+def load(paths, target=None):
+    """analysis.json들을 읽어 (계산에 쓸 회차, 뺀 회차 설명)을 돌려준다.
+    손실 흔적이 있으면 뺀다: 재전송은 cwnd를 줄여 슬로 스타트 전제를 깨고, 캡처 누락은 라운드 크기를 잘못 세게 한다.
+    target(목표 단계)이 있으면 그 단계까지(handshake 포함)의 손실만 본다. 목표 단계를 다 받은 뒤의 손실은 그 전 라운드에
+    영향을 줄 수 없기 때문이다. 이런 회차는 남기고 r['loss_after_target']에 설명을 달아 보고에 적는다."""
     runs = []
     for p in paths:
         d = json.load(open(p))
         runs.extend(d if isinstance(d, list) else [d])
     ok = [r for r in runs if 'error' not in r]
     bad = [r['error'] for r in runs if 'error' in r]
-    # 재전송이 있으면 패킷 손실로 cwnd가 줄어 슬로 스타트 전제가 깨지므로 뺀다
-    lossy = [r for r in ok if r.get('retransmissions')]
-    ok = [r for r in ok if not r.get('retransmissions')]
-    bad += [f"{r.get('file', '?')}: 재전송 {r['retransmissions']}회로 제외" for r in lossy]
-    return ok, bad
+    keep = []
+    for r in ok:
+        reason = loss_reason(r)
+        stages = (r.get('loss') or {}).get('stages')
+        if reason and target is not None and stages and all(s > target for s in stages):
+            r['loss_after_target'] = reason
+            reason = ''
+        if reason:
+            bad.append(f"{r.get('file', '?')}: {reason}로 제외")
+        else:
+            keep.append(r)
+    return keep, bad
+
+
+LOSS_LABELS = (('late_segments', '재전송(늦게 채워진 구간)'), ('duplicate_segments', '재전송(같은 구간 재수신)'),
+               ('capture_missed_ranges', '캡처 누락'))
+
+
+def loss_reason(r):
+    """손실 흔적 설명. 없으면 빈 문자열. loss가 없는 예전 analysis.json은 재전송 집계만 본다."""
+    loss = r.get('loss')
+    if loss is None:
+        return f"재전송 {r['retransmissions']}회" if r.get('retransmissions') else ''
+    parts = [f"{label} {loss[k]}회" for k, label in LOSS_LABELS if loss.get(k)]
+    if not parts:
+        return f"재전송 {r['retransmissions']}회" if r.get('retransmissions') else ''
+    where = [s for s in loss.get('stages', [])]
+    return ', '.join(parts) + (f" ({', '.join('handshake' if s == 0 else f'{s}단계' for s in where)})" if where else '')
 
 
 def share_init_cwnd(runs, extra=()):
@@ -360,9 +387,10 @@ def main():
     ap.add_argument('--target-stage', type=int, help='이 단계까지의 RTT만 합산 (예: LCP 리소스가 받아지는 단계)')
     ap.add_argument('--init-cwnd-from', nargs='+', default=[], help='같은 서버의 다른 페이지 analysis.json. 초기 cwnd 하한에만 쓴다')
     a = ap.parse_args()
-    runs, bad = load(a.analysis)
+    runs, bad = load(a.analysis, a.target_stage)
     if not runs:
         sys.exit('분석 가능한 측정이 없습니다: ' + '; '.join(bad))
+    # 다른 페이지는 초기 cwnd 하한에만 쓰고 그 하한은 연결 전체 라운드에서 구하므로, 손실이 어디서 났든 뺀다
     extra, _ = load(a.init_cwnd_from) if a.init_cwnd_from else ([], [])
     shared_iw = share_init_cwnd(runs, extra)
     cal = calibrate(runs)
@@ -371,6 +399,9 @@ def main():
         json.dump(cal, open(a.json, 'w'), ensure_ascii=False, indent=2)
     what_if = {int(k): int(v) for k, v in (x.split('=') for x in a.stage_bytes)}
     print(report(cal, what_if, a.target_stage))
+    later = [f"{r.get('file', '?')}: {r['loss_after_target']}" for r in runs if r.get('loss_after_target')]
+    if later:
+        print(f"\n> 목표 단계({a.target_stage}단계)를 다 받은 뒤에만 손실이 있어 포함한 측정: " + '; '.join(later))
     if bad:
         print('\n> 분석 실패한 측정: ' + '; '.join(bad))
 
