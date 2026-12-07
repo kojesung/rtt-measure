@@ -143,12 +143,14 @@ poudy.site(HTTP/2, Next.js SSR, HTML 압축 후 46kB) 5회 실측에서, 5회 �
 ## 캡처 시작·종료 (tcpdump 준비 대기, 즉시 모드, 커널 드롭)
 자동 캡처는 tcpdump를 켜고 고정으로 1초 기다린 뒤 브라우저를 열었습니다. 1초는 "아마 준비됐겠지"라는 추정이라, 준비가 늦으면 연결의 맨 앞(SYN, ClientHello)이 파일에 남지 않습니다. tcpdump 소스(`tcpdump.c`)를 보면 캡처를 켜고(`pcap_activate`) 필터를 건 뒤(`pcap_setfilter`) `-w` 파일을 열고 나서 `listening on ...`을 출력합니다. 그래서 이 줄을 기다립니다. 이 맥에서는 0.02초 만에 나왔습니다.
 
-이 확인 중에 더 큰 문제를 찾았습니다. macOS tcpdump는 패킷을 커널 버퍼에 약 1초 모았다가 넘기는데, 그 사이 tcpdump를 끝내면 버퍼에 남은 패킷이 파일에 쓰이지 않고 `dropped by kernel`에도 잡히지 않습니다. `--immediate-mode`를 붙여 해결했습니다.
+종료 쪽에도 빠지는 구간이 있었습니다. capture.py는 tcpdump가 무엇을 받았는지 보지 않고, **브라우저 기준으로** 페이지 로드가 끝나고 `--settle-ms`(기본 1.5초) + 0.5초가 지나면 tcpdump를 끕니다. 그런데 macOS의 커널 캡처 장치(BPF)는 패킷을 버퍼에 모아 두었다가 버퍼가 차거나 tcpdump가 정한 시간 제한(1초)이 지나야 tcpdump에 넘깁니다. 그래서 브라우저가 이미 받은 패킷도 tcpdump에는 아직 안 넘어왔을 수 있고, 이때 tcpdump를 끝내면 버퍼에 남은 패킷은 파일에 쓰이지 않습니다. `dropped by kernel`에도 잡히지 않고, `received by filter`(커널 필터를 통과한 수)와 `captured`(파일에 쓴 수)의 차이로만 드러납니다. `--immediate-mode`를 붙이면 커널이 패킷을 모아 두지 않고 바로 넘겨서 이 구간이 없어집니다.
+
+실제 측정에서 빠질 수 있는 건 tcpdump를 끄기 전 마지막 1초 안의 패킷입니다. 로드 뒤 2초를 기다리므로 대상 단계의 데이터는 대부분 이미 넘어와 있고, 주로 연결 종료(FIN)나 늦게 끝난 요청의 꼬리가 해당합니다. 결과를 틀리게 만든 사례를 확인한 것은 아니고, 비용 없이 막을 수 있어서 막았습니다.
 
 | 확인 (이 맥, en0, tcpdump 4.99.1) | `-U`만 | `--immediate-mode` 추가 |
 | --- | --- | --- |
-| curl 연결이 끝나고 0.5초 뒤 tcpdump 종료, 4회 | 1회만 기록, 3회는 연결이 파일에 통째로 없음 | 4회 모두 SYN부터 양쪽 FIN까지 완전 |
+| curl 연결이 끝나고 0.5초 뒤 tcpdump 종료, 4회 | 1회만 기록, 3회는 연결이 파일에 통째로 없음 (received 31·32·112 / captured 0) | 4회 모두 SYN부터 양쪽 FIN까지 완전 |
 
-종료할 때 `N packets dropped by kernel` 등 통계를 읽어 `run-N.json`의 `capture_stats`에 남기고, 드롭이 있으면 경고합니다. 드롭 수는 443 포트 전체 기준이라, 대상 연결에서 빠졌는지는 analyze.py의 캡처 누락 감지로 판단합니다.
+종료할 때 `N packets dropped by kernel` 등 통계를 읽어 `run-N.json`의 `capture_stats`에 남기고, 드롭이 있으면 경고합니다. 드롭 수는 캡처 포트 전체 기준이라, 대상 연결에서 빠졌는지는 analyze.py의 캡처 누락 감지로 판단합니다.
 
 브라우저까지 띄우는 실제 측정(`capture.py <URL>`)은 이 PR에서 돌려 보지 않았습니다. tcpdump 시작·종료 함수는 실제 tcpdump로, 실패 경우(권한 없음, 준비 줄 없음)는 가짜 tcpdump로(`tests/test_capture.py`) 확인했습니다.
