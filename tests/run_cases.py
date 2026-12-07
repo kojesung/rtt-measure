@@ -65,7 +65,9 @@ def compare(result, expected):
     for w, g in zip(want_stages, got_stages):
         i = g['index']
         rounds = g['round_segments']
-        if len(rounds) != len(w['rounds']):
+        if 'rounds' not in w:
+            pass
+        elif len(rounds) != len(w['rounds']):
             errors.append(f"{i}단계 라운드 수 {len(rounds)} {rounds} (기대 {len(w['rounds'])} {w['rounds']})")
         elif not close_list(rounds, w['rounds'], ROUND_TOLERANCE):
             errors.append(f"{i}단계 라운드 크기 {rounds} (기대 {w['rounds']}, 허용 ±{ROUND_TOLERANCE})")
@@ -74,7 +76,19 @@ def compare(result, expected):
         for key in ('server_waits_ms', 'stalls_ms'):
             if key in w and not close_list(g.get(key, []), w[key], MS_TOLERANCE):
                 errors.append(f"{i}단계 {key} {g.get(key)} (기대 {w[key]}, 허용 ±{MS_TOLERANCE}ms)")
+    # 손실 흔적: 기대값에 없으면 '손실 없음'을 기대한다(손실 없는 케이스에서 잘못 잡지 않는지 확인)
+    want_loss = expected.get('loss', NO_LOSS)
+    got_loss = result.get('loss')
+    if got_loss is None:
+        errors.append("loss 필드가 없음 (손실 흔적을 내지 않는 analyze.py)")
+    else:
+        for key, want in want_loss.items():
+            if got_loss.get(key) != want:
+                errors.append(f"loss.{key} {got_loss.get(key)} (기대 {want})")
     return errors
+
+
+NO_LOSS = {'duplicate_segments': 0, 'late_segments': 0, 'capture_missed_ranges': 0}
 
 
 def main():

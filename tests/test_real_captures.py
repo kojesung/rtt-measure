@@ -25,7 +25,7 @@ TARGET_STAGE = 2
 STAGE_KEYS = ('index', 'request_count', 'segments', 'bytes', 'round_segments', 'bandwidth_limited',
               'stalls_ms', 'server_waits_ms', 'overlaps_previous')
 RUN_KEYS = ('error', 'rtt_ms', 'handshake_rtt_ms', 'mss', 'payload_per_segment', 'tls_server_segments',
-            'init_cwnd_lower_bound', 'retransmissions')
+            'init_cwnd_lower_bound', 'retransmissions', 'loss')
 
 
 def capture_dirs():

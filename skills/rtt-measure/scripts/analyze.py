@@ -174,6 +174,90 @@ def merge_cwnd_rounds(raw, delivered, iw=MIN_INIT_CWND):
 
 TS_TICK = 0.001   # TCP timestamp 해상도(보통 1ms). 이만큼은 측정 오차로 본다
 
+TCP_OPT_SACK = 5
+
+
+def _subtract(ranges, s, e):
+    """구간 목록 [[start, end, ...]]에서 [s, e)를 뺀다. 뺀 부분이 있으면 True"""
+    hit, out = False, []
+    for r in ranges:
+        a, b = r[0], r[1]
+        if e <= a or b <= s:
+            out.append(r); continue
+        hit = True
+        if a < s:
+            out.append([a, s] + r[2:])
+        if e < b:
+            out.append([e, b] + r[2:])
+    ranges[:] = out
+    return hit
+
+
+def loss_signs(pkts):
+    """서버 → 클라이언트 데이터의 손실 흔적. 캡처 위치가 클라이언트라서 세 가지로 나눠 본다.
+
+    late(늦게 채워진 구간): 뒤 구간이 먼저 도착하고 빈 구간이 나중에 채워짐. 원본이 네트워크에서 사라져 재전송된 것
+        (또는 순서가 뒤바뀐 것). 사라진 원본은 클라이언트에 오지 않으니 캡처에는 재전송본 한 번만 보인다.
+        Wireshark에서는 뒤 구간에 'Previous segment not captured', 채운 쪽에 'Retransmission'이 붙는 경우다.
+    duplicate(같은 구간 재수신): 이미 받은 구간이 다시 옴. 원본이 도착했는데 서버가 또 보낸 것(ACK 손실, 이른 RTO, TLP).
+    capture_missed(캡처 누락): 캡처에 없는 구간을 클라이언트가 ACK함. 클라이언트는 받았는데 tcpdump가 놓친 것
+        (Wireshark의 'ACKed unseen segment').
+
+    late와 duplicate는 서버의 cwnd를 줄이거나(RFC 5681) 라운드 타이밍을 흐트러뜨리고, capture_missed는 라운드 크기를
+    잘못 세게 만든다. 어느 쪽이든 그 회차의 라운드 계산을 믿을 수 없다.
+    반환: ({개수}, [(시각, 종류)]). 순번은 첫 서버 데이터 기준 상대값으로 바꿔 32비트 순환을 피한다."""
+    base = nxt = None          # nxt: 지금까지 본 서버 데이터의 끝(상대 순번)
+    holes = []                 # 아직 캡처에 나타나지 않은 빈 구간 [[start, end, 생긴 시각]]
+    counts = {'duplicate_segments': 0, 'late_segments': 0, 'capture_missed_ranges': 0, 'client_sack_packets': 0}
+    events = []
+
+    def rel(seq):
+        return (seq - base) & 0xFFFFFFFF
+
+    for ts, d, t in pkts:
+        if d == 'c2s':
+            if any(k == TCP_OPT_SACK for k, _ in dpkt.tcp.parse_opts(t.opts)):
+                counts['client_sack_packets'] += 1
+            if base is None or not t.flags & dpkt.tcp.TH_ACK:
+                continue
+            a = rel(t.ack)
+            if a >= 0x80000000:          # 첫 서버 데이터보다 앞(handshake ACK)
+                continue
+            if a > nxt:                  # 캡처에서 본 끝보다 뒤까지 확인함 = 끝부분을 캡처가 놓침
+                holes.append([nxt, a, ts]); nxt = a
+            for h in [h for h in holes if h[0] < a]:
+                counts['capture_missed_ranges'] += 1
+                events.append((h[2], 'capture_missed'))   # 빈 구간이 생긴 시각(그 데이터가 도착했어야 할 때)
+                _subtract(holes, h[0], min(h[1], a))
+            continue
+        if t.flags & dpkt.tcp.TH_SYN:
+            continue
+        if t.plen == 0:
+            if t.flags & dpkt.tcp.TH_FIN and base is not None and rel(t.seq) == nxt:
+                nxt += 1                 # FIN도 순번 1을 쓴다
+            continue
+        if base is None:
+            base, nxt = t.seq, t.plen
+            continue
+        s = rel(t.seq)
+        e = s + t.plen
+        if s >= 0x80000000:              # 첫 서버 데이터보다 앞 순번(드묾): 이미 받은 구간으로 본다
+            counts['duplicate_segments'] += 1
+            events.append((ts, 'duplicate'))
+            continue
+        if s > nxt:
+            holes.append([nxt, s, ts])   # 앞 구간 없이 뒤 구간이 먼저 옴
+        if s < nxt:
+            opened = [h[2] for h in holes if h[0] < e and s < h[1]]
+            if _subtract(holes, s, min(e, nxt)):
+                counts['late_segments'] += 1
+                events.append((min(opened), 'late'))   # 손실이 일어난 시각 = 구멍이 생긴 시각
+            else:
+                counts['duplicate_segments'] += 1
+                events.append((ts, 'duplicate'))
+        nxt = max(nxt, e)
+    return counts, events
+
 
 def server_idle(segs, sdata, cacks, rtt, request_ts):
     """서버 유휴 시간. (첫 응답 전 유휴, {세그먼트 i와 i+1 사이: 유휴}).
@@ -504,6 +588,10 @@ def analyze(path, host=None, server_ip=None, client_port=None, window=None):
         })
 
     first_req = stage_groups[0]['start'] if stage_groups else None
+    loss, loss_events = loss_signs(pkts)
+    # 손실이 일어난 단계: 그 시각 이전에 시작한 마지막 단계. 0은 첫 요청 전(handshake, TLS)
+    starts = [g['start'] for g in stage_groups]
+    loss['stages'] = sorted({sum(1 for s in starts if s <= ts) for ts, kind in loss_events})
     return {
         'file': path,
         'host': host or flow_sni(flow),
@@ -525,7 +613,8 @@ def analyze(path, host=None, server_ip=None, client_port=None, window=None):
         # 2보다 크면 그 차이는 서버의 TLS 처리 시간 등 RTT 외 대기다.
         'first_request_after_rtt_units': round((first_req - t_syn) / handshake_rtt, 2) if first_req else None,
         'first_request_after_ms': round((first_req - t_syn) * 1000, 1) if first_req else None,
-        'retransmissions': retrans,
+        'retransmissions': retrans,             # 같은 seq로 다시 온 서버 데이터 수(예전 집계, 호환용)
+        'loss': loss,                           # 손실 흔적과 일어난 단계. budget.py는 목표 단계까지 손실이 있으면 회차를 뺀다
         'stages': stages,
     }
 
