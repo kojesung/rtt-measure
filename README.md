@@ -200,6 +200,7 @@ python tests/test_real_rounds.py                                   # 실측 라�
 python tests/test_budget.py                                        # 합성 회차로 예산 보고 규칙 확인
 python tests/test_payload.py                                       # 헤더에서 읽은 옵션 길이로 세그먼트당 데이터 확인
 python tests/run_cases.py                                          # 합성 캡처 케이스를 기대값과 비교 (tests/cases/)
+python tests/test_capture.py                                       # 가짜 tcpdump로 캡처 시작 대기·종료 통계 확인
 ```
 
 모든 테스트는 실패하면 종료 코드 1로 끝납니다. 테스트 목록과 케이스 설명은 [tests/README.md](tests/README.md)에 있습니다.

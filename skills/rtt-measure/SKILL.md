@@ -65,7 +65,7 @@ osascript -e "do shell script \"chown $(id -un) /dev/bpf*\" with administrator p
 - Linux에는 재부팅 전까지만 유지되는 같은 방법이 없으므로 2나 3을 고르게 한다.
 
 **2. 직접 캡처**
-`--check`가 출력한 `sudo tcpdump ...` 명령을 주고, **본인 터미널의 새 창에서 실행해 켜 둔 채로** 알려 달라고 요청한다. 에이전트 세션 안에서 실행하면(Claude Code의 `!` 등) 측정이 끝날 때까지 세션이 멈추므로 새 창이어야 한다. 3단계에서 `--no-capture`로 측정한다.
+`--check`가 출력한 `sudo tcpdump ...` 명령을 주고, **본인 터미널의 새 창에서 실행해 켜 둔 채로** 알려 달라고 요청한다. 창에 `tcpdump: listening on ...` 줄이 보인 뒤에 알려 달라고 한다. 이 줄은 캡처가 켜지고 필터가 걸린 뒤에 나오므로, 그 전에 측정을 시작하면 연결의 맨 앞(SYN, ClientHello)이 파일에 남지 않는다. 에이전트 세션 안에서 실행하면(Claude Code의 `!` 등) 측정이 끝날 때까지 세션이 멈추므로 새 창이어야 한다. 3단계에서 `--no-capture`로 측정한다.
 
 **3. 영구 설정**
 - macOS: Wireshark를 설치하면서 ChmodBPF를 함께 설치하거나, 본인 터미널에서 `brew install --cask wireshark-chmodbpf`를 실행한다(설치 중 sudo 비밀번호를 묻기 때문에 에이전트가 대신 실행할 수 없다). 설치 후 로그아웃했다가 다시 로그인해야 적용된다.
@@ -84,8 +84,10 @@ tcpdump가 없으면(Linux) 설치한다. 데스크톱 환경이면 `pkexec apt-
 ```
 - 회차마다 새 브라우저를 띄우므로 브라우저 캐시가 없고 새 연결이다. QUIC을 꺼서 HTTP/2(TCP)로 연결된다.
 - `--warmup`: CDN 캐시만 데운다(브라우저 캐시는 매번 비어 있다). CDN MISS는 오리진에서 파일을 가져오는 시간이라 크기나 RTT와 무관하고 측정마다 크게 흔들리기 때문이다. 그래도 MISS가 나면 분석에서 대기로 따로 표시된다.
-- 회차마다 `run-N.json`이 남는다. HTML에 명시된 리소스(`declared`), 브라우저가 보낸 요청 묶음(`request_groups`), 회차 시작·끝 시각(`window`)이 들어 있다. 자동 캡처면 `run-N.pcap`도 남는다.
-- 수동 캡처였다면 측정이 끝난 뒤 사용자에게 tcpdump를 Ctrl+C로 종료해 달라고 요청한다.
+- 회차마다 `run-N.json`이 남는다. HTML에 명시된 리소스(`declared`), 브라우저가 보낸 요청 묶음(`request_groups`), 회차 시작·끝 시각(`window`)이 들어 있다. 자동 캡처면 `run-N.pcap`과 tcpdump 종료 통계(`capture_stats`)도 남는다.
+- 자동 캡처는 tcpdump가 `listening on` 줄을 출력할 때까지 기다린 뒤 브라우저를 연다. `--immediate-mode`로 캡처해서, tcpdump를 끝낼 때 커널 버퍼에 남은 패킷이 파일에서 빠지지 않는다.
+- `! tcpdump가 패킷 N개를 기록하지 못했습니다` 경고가 나오면(커널 캡처 버퍼 넘침), 그 수는 443 포트 전체 기준이라 대상 연결에서 빠졌는지는 analyze.py 결과의 `loss.capture_missed_ranges`로 확인한다. 빠졌으면 budget.py가 그 회차를 뺀다.
+- 수동 캡처였다면 측정이 끝난 뒤 사용자에게 tcpdump를 Ctrl+C로 종료해 달라고 요청하고, 마지막에 나온 `N packets dropped by kernel` 줄을 알려 달라고 한다. 0이 아니면 위 경고와 같이 `loss.capture_missed_ranges`를 확인한다.
 - HTTP/2가 아닌 프로토콜 경고가 나온 회차는 분석에서 뺀다.
 - 와이파이에서는 RTT가 회차마다 크게 흔들릴 수 있다. 예산 결과에 "RTT 수를 하나로 말할 수 없음"이 나오면 budget.py가 덧붙인 재측정 안내를 그대로 전한다. 9회 미만이면 회차를 9회로 늘리고, 이미 9회 이상이면 유선이나 다른 네트워크에서 다시 잰다. 유선으로 바꿔도 capture.py가 기본 경로의 인터페이스를 찾아 캡처한다.
 
