@@ -1,84 +1,108 @@
-import json, os, subprocess, sys
-sys.path.insert(0, os.path.dirname(__file__))
-from gen import Flow, HOST
-D = os.path.dirname(__file__)
+"""합성 캡처 케이스를 만들어 analyze.py로 분석하고, 케이스마다 적어 둔 기대값과 비교한다.
 
-def analyze(script, path):
-    out = subprocess.run([sys.executable, '-I', script, path, '--host', HOST], capture_output=True, text=True)
+케이스는 tests/cases/<이름>/ 폴더 하나에 하나씩 있다.
+  case.py    build(path): 합성 pcap을 만든다. EXPECTED: 기대값
+  README.md  이 케이스가 재현하는 실측 상황과 기대값의 근거
+
+사용:
+  python tests/run_cases.py                      # 저장소의 analyze.py로 전체 케이스
+  python tests/run_cases.py --only early-flush   # 케이스 하나만
+  python tests/run_cases.py --analyze 다른/analyze.py   # 다른 버전과 비교할 때
+
+기대값과 다르면 FAIL을 출력하고 종료 코드 1로 끝난다.
+"""
+import argparse, importlib.util, json, os, subprocess, sys, tempfile
+
+D = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, D)
+from gen import HOST
+
+DEFAULT_ANALYZE = os.path.join(D, '..', 'skills', 'rtt-measure', 'scripts', 'analyze.py')
+
+# 라운드 경계 근처의 세그먼트 몇 개는 TCP timestamp 해상도(1ms) 때문에 이웃 라운드로 넘어갈 수 있다.
+# 라운드 수는 정확히 맞아야 하고, 라운드 크기는 이만큼까지 차이를 허용한다.
+ROUND_TOLERANCE = 3
+MS_TOLERANCE = 5.0      # 서버 대기·긴 대기(ms)
+RTT_TOLERANCE = 0.5     # 전송 중 RTT(ms)
+
+
+def load_cases():
+    root = os.path.join(D, 'cases')
+    cases = []
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name, 'case.py')
+        if not os.path.isfile(path):
+            continue
+        spec = importlib.util.spec_from_file_location(f'case_{name.replace("-", "_")}', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases.append((name, mod))
+    return cases
+
+
+def analyze(script, pcap):
+    out = subprocess.run([sys.executable, '-I', script, pcap, '--host', HOST], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip())
     return json.loads(out.stdout)
 
-def case_ssr_wait(path):
-    """1단계: HTML 3세그먼트 → 서버 렌더 대기 → 22세그먼트. 2단계: 정상 슬로 스타트 40/80/30
-    기대: 1단계 2라운드, 서버 유휴 약 60ms. 이 합성에서는 관측으로 올릴 수 있는 초기 cwnd 하한이 14라 3+22=25가
-    하한(14+5) 안에 들어가지 않는다. 즉 초기 cwnd가 실제로 작다면 대기가 없었어도 2라운드가 필요했다"""
-    f = Flow(rtt=0.02); t = f.handshake()
-    f.request(t); f.burst(t + 0.02, 3); f.burst(t + 0.02 + 0.08, 22)
-    t2 = t + 0.02 + 0.08 + 0.03
-    f.request(t2); f.burst(t2 + 0.02, 40); f.burst(t2 + 0.04, 80); f.burst(t2 + 0.06, 30)
-    f.write(path)
 
-def case_paced_slow_start(path):
-    """2단계: 페이싱으로 공백 없이, 47/66/71/137/52.
-    기대: 4라운드. 관측으로 구한 초기 cwnd 하한으로 보면 마지막 52는 앞 라운드와 합쳐도 cwnd 하한 안이라 cwnd 때문에 밀린 게 아니다"""
-    f = Flow(rtt=0.025); t = f.handshake()
-    f.request(t); f.burst(t + 0.025, 5)
-    t2 = t + 0.06; f.request(t2)
-    s = t2 + 0.025
-    for k, n in enumerate([47, 66, 71, 137, 52]):
-        f.burst(s + k * 0.025, n, spread=0.015)   # 페이싱: RTT의 0.6
-    f.write(path)
+def close_list(got, want, tol):
+    return len(got) == len(want) and all(abs(g - w) <= tol for g, w in zip(got, want))
 
-def case_bandwidth(path):
-    """2단계: 대역폭 제한, RTT 창마다 36개로 평평 (2.4GHz 69Mbps 같은 경우)"""
-    f = Flow(rtt=0.006); t = f.handshake()
-    f.request(t); f.burst(t + 0.006, 5)
-    t2 = t + 0.02; f.request(t2)
-    s = t2 + 0.006
-    for k, n in enumerate([30, 36, 36, 36, 36, 36, 20]):
-        f.burst(s + k * 0.006, n, spread=0.00599)
-    f.write(path)
 
-def case_early_flush(path):
-    """HTML <head> 3세그먼트 먼저 → 브라우저가 바로 하위 리소스 요청 → HTML 나머지와 리소스가 섞여 옴"""
-    f = Flow(rtt=0.02); t = f.handshake()
-    f.request(t); f.burst(t + 0.017, 3)
-    f.request(t + 0.019)                      # HTML 받는 중에 나간 요청. 실제 RTT가 handshake 때보다 조금 짧았던 경우
-    f.burst(t + 0.06, 20); f.burst(t + 0.08, 50); f.burst(t + 0.10, 40)
-    f.write(path)
+def compare(result, expected):
+    """기대값과 다른 항목을 문장 목록으로 돌려준다. 빈 목록이면 통과."""
+    if 'error' in result:
+        return [f"분석 실패: {result['error']}"]
+    errors = []
+    if 'rtt_ms' in expected and abs(result['rtt_ms'] - expected['rtt_ms']) > RTT_TOLERANCE:
+        errors.append(f"전송 중 RTT {result['rtt_ms']}ms (기대 {expected['rtt_ms']}ms)")
+    want_stages = expected.get('stages', [])
+    got_stages = result['stages']
+    if len(got_stages) != len(want_stages):
+        errors.append(f"단계 수 {len(got_stages)} (기대 {len(want_stages)})")
+    for w, g in zip(want_stages, got_stages):
+        i = g['index']
+        rounds = g['round_segments']
+        if len(rounds) != len(w['rounds']):
+            errors.append(f"{i}단계 라운드 수 {len(rounds)} {rounds} (기대 {len(w['rounds'])} {w['rounds']})")
+        elif not close_list(rounds, w['rounds'], ROUND_TOLERANCE):
+            errors.append(f"{i}단계 라운드 크기 {rounds} (기대 {w['rounds']}, 허용 ±{ROUND_TOLERANCE})")
+        if 'bandwidth_limited' in w and g['bandwidth_limited'] != w['bandwidth_limited']:
+            errors.append(f"{i}단계 대역폭 제한 {g['bandwidth_limited']} (기대 {w['bandwidth_limited']})")
+        for key in ('server_waits_ms', 'stalls_ms'):
+            if key in w and not close_list(g.get(key, []), w[key], MS_TOLERANCE):
+                errors.append(f"{i}단계 {key} {g.get(key)} (기대 {w[key]}, 허용 ±{MS_TOLERANCE}ms)")
+    return errors
 
-def case_inflated_handshake(path):
-    """handshake RTT 60ms(와이파이 절전 해제로 부풂), 실제 RTT 20ms. 2단계는 페이싱 슬로 스타트 40/80/160/40"""
-    f = Flow(rtt=0.02, handshake_rtt=0.06); t = f.handshake()
-    f.request(t); f.burst(t + 0.02, 5)
-    t2 = t + 0.045; f.request(t2)
-    s = t2 + 0.02
-    for k, n in enumerate([40, 80, 160, 40]):
-        f.burst(s + k * 0.02, n, spread=0.012)    # 페이싱: RTT의 0.6
-    f.write(path)
 
-def case_phase_shift(path):
-    """실측 실패 재현: 정답 4라운드(30/60/120/32). 최소 RTT는 19ms지만 전송 중에는 큐가 쌓여
-    라운드 간격이 23ms로 늘었고, 서버가 라운드마다 간격 전체에 걸쳐 페이싱해서 공백이 없다.
-    최소 RTT 격자(19ms)로 자르면 라운드 경계와 위상이 어긋나 조각 창이 생긴다."""
-    f = Flow(rtt=0.019, handshake_rtt=0.04); t = f.handshake()
-    f.request(t); f.burst(t + 0.019, 2)
-    t2 = t + 0.03; f.request(t2)
-    s = t2 + 0.019
-    f.rtt_from.append((s, 0.023))                   # 2단계부터 실제 왕복(큐 포함) 23ms
-    for k, n in enumerate([30, 60, 120, 32]):
-        f.burst(s + k * 0.023, n, spread=0.014)   # 페이싱: 라운드 간격의 0.6
-    f.write(path)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--analyze', default=DEFAULT_ANALYZE, help='검사할 analyze.py 경로')
+    ap.add_argument('--only', help='이 이름의 케이스만 실행')
+    ap.add_argument('--keep', help='만든 pcap을 이 폴더에 남긴다(기본은 임시 폴더)')
+    a = ap.parse_args()
 
-CASES = [('SSR 서버 렌더 대기', case_ssr_wait), ('페이싱 슬로 스타트', case_paced_slow_start),
-         ('대역폭 제한', case_bandwidth), ('early flush', case_early_flush),
-         ('handshake RTT 부풂', case_inflated_handshake), ('라운드 위상 어긋남', case_phase_shift)]
+    out_dir = a.keep or tempfile.mkdtemp(prefix='rtt-cases-')
+    os.makedirs(out_dir, exist_ok=True)
+    fail = 0
+    for name, mod in load_cases():
+        if a.only and name != a.only:
+            continue
+        pcap = os.path.join(out_dir, name + '.pcap')
+        mod.build(pcap)
+        result = analyze(a.analyze, pcap)
+        errors = compare(result, mod.EXPECTED)
+        summary = [(s['index'], s['round_segments'], '대역폭 제한' if s['bandwidth_limited'] else '')
+                   for s in result.get('stages', [])]
+        print(f"{'FAIL' if errors else 'OK  '} {name}: {summary}")
+        for e in errors:
+            print(f"     - {e}")
+        fail += bool(errors)
+    print(f"\n{'실패 ' + str(fail) + '건' if fail else '전체 통과'}")
+    sys.exit(1 if fail else 0)
+
 
 if __name__ == '__main__':
-    scripts = sys.argv[1:]
-    for name, fn in CASES:
-        p = os.path.join(D, name.replace(' ', '_') + '.pcap'); fn(p)
-        for sc in scripts:
-            d = analyze(sc, p)
-            st = [(s['index'], s['round_segments'], '대역폭제한' if s['bandwidth_limited'] else '', s['stalls_ms'] + s.get('server_waits_ms', [])) for s in d['stages']]
-            st.append(f"rtt {d['rtt_ms']}ms")
-            print(f'{name:12} | {os.path.basename(os.path.dirname(os.path.dirname(sc)))[:10]:10} | {st}')
+    main()
