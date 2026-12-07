@@ -138,3 +138,17 @@ poudy.site(HTTP/2, Next.js SSR, HTML 압축 후 46kB) 5회 실측에서, 5회 �
 | 실측 shout-ou.tz 18회 | 같은 seq 재전송 2회(3·4단계) 제외 | 목표 단계 뒤라 포함. 2단계 결과(4 RTT) 같음 |
 | 블로그 개선 전·후 | 4 RTT 총 7, 3 RTT 총 6 | 같음 (개선 전은 3단계에서만 손실이라 포함) |
 | 실측 30회의 다른 분석 값 (RTT, 단계, 라운드, 대역폭 판정) | | 바뀌지 않음 (`loss` 필드만 추가) |
+
+
+## 캡처 시작·종료 (tcpdump 준비 대기, 즉시 모드, 커널 드롭)
+자동 캡처는 tcpdump를 켜고 고정으로 1초 기다린 뒤 브라우저를 열었습니다. 1초는 "아마 준비됐겠지"라는 추정이라, 준비가 늦으면 연결의 맨 앞(SYN, ClientHello)이 파일에 남지 않습니다. tcpdump 소스(`tcpdump.c`)를 보면 캡처를 켜고(`pcap_activate`) 필터를 건 뒤(`pcap_setfilter`) `-w` 파일을 열고 나서 `listening on ...`을 출력합니다. 그래서 이 줄을 기다립니다. 이 맥에서는 0.02초 만에 나왔습니다.
+
+이 확인 중에 더 큰 문제를 찾았습니다. macOS tcpdump는 패킷을 커널 버퍼에 약 1초 모았다가 넘기는데, 그 사이 tcpdump를 끝내면 버퍼에 남은 패킷이 파일에 쓰이지 않고 `dropped by kernel`에도 잡히지 않습니다. `--immediate-mode`를 붙여 해결했습니다.
+
+| 확인 (이 맥, en0, tcpdump 4.99.1) | `-U`만 | `--immediate-mode` 추가 |
+| --- | --- | --- |
+| curl 연결이 끝나고 0.5초 뒤 tcpdump 종료, 4회 | 1회만 기록, 3회는 연결이 파일에 통째로 없음 | 4회 모두 SYN부터 양쪽 FIN까지 완전 |
+
+종료할 때 `N packets dropped by kernel` 등 통계를 읽어 `run-N.json`의 `capture_stats`에 남기고, 드롭이 있으면 경고합니다. 드롭 수는 443 포트 전체 기준이라, 대상 연결에서 빠졌는지는 analyze.py의 캡처 누락 감지로 판단합니다.
+
+브라우저까지 띄우는 실제 측정(`capture.py <URL>`)은 이 PR에서 돌려 보지 않았습니다. tcpdump 시작·종료 함수는 실제 tcpdump로, 실패 경우(권한 없음, 준비 줄 없음)는 가짜 tcpdump로(`tests/test_capture.py`) 확인했습니다.

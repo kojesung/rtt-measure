@@ -13,7 +13,7 @@
   capture.py https://example.com/ --runs 5 --warmup --out rtt-runs
   capture.py https://example.com/ --runs 5 --warmup --out rtt-runs --no-capture
 """
-import argparse, json, os, platform, shutil, signal, subprocess, sys, time
+import argparse, json, os, platform, re, shutil, signal, subprocess, sys, threading, time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
@@ -77,8 +77,11 @@ def default_iface():
 
 
 def tcpdump_cmd(iface, path):
-    # 패킷 전체를 저장한다: SNI(ClientHello)를 읽어야 대상 연결을 찾을 수 있다
-    return ['tcpdump', '-i', iface, '-U', '-w', path, 'tcp port 443']
+    # 패킷 전체를 저장한다: SNI(ClientHello)를 읽어야 대상 연결을 찾을 수 있다.
+    # --immediate-mode: 커널이 패킷을 버퍼에 모아 두지 않고 바로 넘긴다. 이게 없으면 macOS에서 패킷이 약 1초 버퍼에 머물다
+    # 써지는데, 그 사이 tcpdump를 끝내면 버퍼에 남은 패킷이 파일에 안 남고 'dropped by kernel'에도 잡히지 않는다
+    # (실측: 끝나고 0.5초 뒤 종료한 curl 연결 4회 중 3회가 파일에 통째로 없음. --immediate-mode로는 4회 모두 완전).
+    return ['tcpdump', '--immediate-mode', '-i', iface, '-U', '-w', path, 'tcp port 443']
 
 
 def can_capture(iface):
@@ -97,21 +100,64 @@ def can_capture(iface):
         return False, str(e)
 
 
-def start_capture(iface, path):
-    proc = subprocess.Popen(tcpdump_cmd(iface, path), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    time.sleep(1.0)
-    if proc.poll() is not None:
-        sys.exit('tcpdump를 시작하지 못했습니다: ' + proc.stderr.read().decode(errors='replace').strip() +
-                 '\n수동 캡처(--no-capture)로 진행하세요.')
-    return proc
+READY_TIMEOUT_S = 10.0   # tcpdump가 캡처 준비를 마칠 때까지 기다리는 최대 시간
 
 
-def stop_capture(proc):
-    proc.send_signal(signal.SIGINT)
+class Capture:
+    """실행 중인 tcpdump. stderr를 계속 읽어 '캡처 준비 완료'와 종료 통계를 잡는다."""
+    def __init__(self, proc):
+        self.proc, self.lines = proc, []
+        self.ready = threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.proc.stderr:
+            self.lines.append(line.rstrip('\n'))
+            # tcpdump는 캡처를 켜고(pcap_activate) 필터를 건 뒤(pcap_setfilter) -w 파일을 열고 나서 이 줄을 출력한다.
+            # -w를 써도 출력된다(-r로 파일을 읽을 때만 안 나온다). 이 줄 뒤에 지나가는 패킷은 모두 기록된다.
+            if 'listening on' in line:
+                self.ready.set()
+
+    def stderr(self):
+        return '\n'.join(self.lines)
+
+
+def start_capture(iface, path, timeout=READY_TIMEOUT_S):
+    """tcpdump를 켜고, 캡처 준비가 끝났다는 줄('listening on ...')이 나올 때까지 기다린다.
+    준비 전에 브라우저를 열면 연결의 맨 앞(SYN, ClientHello)이 파일에 남지 않아 analyze.py가 연결을 찾지 못한다."""
+    proc = subprocess.Popen(tcpdump_cmd(iface, path), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    cap = Capture(proc)
+    deadline = time.time() + timeout
+    while not cap.ready.wait(0.05):
+        if proc.poll() is not None:
+            cap.reader.join(1)
+            sys.exit('tcpdump를 시작하지 못했습니다: ' + cap.stderr().strip() + '\n수동 캡처(--no-capture)로 진행하세요.')
+        if time.time() > deadline:
+            proc.kill()
+            sys.exit(f'tcpdump가 {timeout:g}초 안에 캡처 준비를 마치지 못했습니다("listening on" 출력 없음): '
+                     + cap.stderr().strip())
+    return cap
+
+
+def capture_stats(text):
+    """tcpdump 종료 통계. 'N packets dropped by kernel'은 커널 캡처 버퍼가 넘쳐 기록하지 못한 패킷 수다."""
+    def num(pattern):
+        m = re.search(r'(\d+) packets? ' + pattern, text)
+        return int(m.group(1)) if m else None
+    return {'captured': num('captured'), 'received_by_filter': num('received by filter'),
+            'dropped_by_kernel': num('dropped by kernel'), 'dropped_by_interface': num('dropped by interface')}
+
+
+def stop_capture(cap):
+    """tcpdump를 끝내고 종료 통계를 돌려준다(통계를 못 읽으면 값이 None)."""
+    cap.proc.send_signal(signal.SIGINT)
     try:
-        proc.wait(timeout=5)
+        cap.proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        cap.proc.kill()
+    cap.reader.join(2)
+    return capture_stats(cap.stderr())
 
 
 def group_requests(entries, declared, gap_ms):
@@ -172,15 +218,16 @@ def main():
         visit(a.url, 300)
     for n in range(1, a.runs + 1):
         pcap = os.path.join(a.out, f'run-{n}.pcap')
-        proc = None if a.no_capture else start_capture(a.iface, pcap)
+        cap = None if a.no_capture else start_capture(a.iface, pcap)
         started = time.time()
+        stats = None
         try:
             data = visit(a.url, a.settle_ms)
         finally:
             time.sleep(0.5)
             ended = time.time()
-            if proc:
-                stop_capture(proc)
+            if cap:
+                stats = stop_capture(cap)
         parser = DeclaredResources(a.url); parser.feed(data['html'])
         declared = {u: k for u, k in parser.urls.items() if urlparse(u).hostname == host}
         other_host = sorted(u for u in parser.urls if urlparse(u).hostname != host)
@@ -191,6 +238,7 @@ def main():
             'url': a.url, 'host': host, 'protocols': protocols,
             'window': {'start': started, 'end': ended},          # 수동 캡처 파일을 회차별로 나누는 기준
             'pcap': None if a.no_capture else pcap,
+            'capture_stats': stats,                               # 자동 캡처일 때 tcpdump 종료 통계(커널 드롭 수 등)
             'html_encoded_bytes': data['nav'] and data['nav']['encodedBodySize'],
             'declared': [{'url': u, 'kind': k, 'requested': u in seen} for u, k in declared.items()],
             'declared_other_host': other_host,                    # 다른 호스트라 이 측정 범위 밖
@@ -203,6 +251,11 @@ def main():
         # 연결 하나의 라운드로 세는 분석이 맞지 않는다(rilog.kr 실측: 고른 연결이 HTML 다음 명시되지 않은 2MB 폰트만 실음).
         if any(p != 'h2' for p in protocols):
             print('  ! HTTP/2가 아닌 프로토콜이 섞였습니다. 이 회차는 분석에서 빼세요.')
+        if stats and stats['dropped_by_kernel']:
+            # 드롭 수는 필터(tcp port 443)를 통과한 모든 연결 기준이라 대상 연결에서 빠졌는지는 알 수 없다.
+            # 대상 연결에서 빠졌으면 analyze.py가 캡처에 없는 구간을 ACK한 것으로 찾아 '캡처 누락'으로 표시하고 budget.py가 뺀다.
+            print(f"  ! tcpdump가 패킷 {stats['dropped_by_kernel']}개를 기록하지 못했습니다(커널 캡처 버퍼 넘침). "
+                  "analyze.py 결과의 loss.capture_missed_ranges를 확인하세요.")
         time.sleep(1.0)  # 회차 사이 간격: 수동 캡처 파일에서 회차가 겹치지 않게
 
 
