@@ -29,7 +29,8 @@ def client_hello(host):
 
 
 class Flow:
-    def __init__(self, rtt=0.02, mss=1250, payload=1238, handshake_rtt=None):
+    def __init__(self, rtt=0.02, mss=1250, payload=1238, handshake_rtt=None, port=443):
+        self.port = port                                # 서버 포트
         self.rtt = rtt                                  # 전송 중 실제 RTT
         self.hs_rtt = handshake_rtt or rtt              # SYN→SYN+ACK (와이파이 절전 해제 등으로 부풀 수 있음)
         self.mss, self.payload = mss, payload
@@ -149,7 +150,7 @@ class Flow:
             if c2s and meta.get('sack'):
                 blocks = meta['sack']
                 opts += b'\x01\x01' + struct.pack('>BB', 5, 2 + 8 * len(blocks)) + b''.join(struct.pack('>II', s, e) for s, e in blocks)
-            tcp = dpkt.tcp.TCP(sport=50000 if c2s else 443, dport=443 if c2s else 50000, flags=flags, opts=opts, data=data)
+            tcp = dpkt.tcp.TCP(sport=50000 if c2s else self.port, dport=self.port if c2s else 50000, flags=flags, opts=opts, data=data)
             tcp.off = 5 + len(opts) // 4
             if c2s:
                 tcp.seq = cseq; cseq += max(len(data), 1 if flags & dpkt.tcp.TH_SYN else 0)

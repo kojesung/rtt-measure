@@ -17,3 +17,4 @@ jobs:
       - run: python tests/test_payload.py
       - run: python tests/run_cases.py
       - run: python tests/test_capture.py
+      - run: python tests/test_port.py
